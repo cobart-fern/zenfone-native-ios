@@ -49,14 +49,20 @@ final class VideoFrameStore {
 
 struct MetalVideoView: UIViewRepresentable {
     let frameStore: VideoFrameStore
+    var onError: ((String) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(frameStore: frameStore)
+        Coordinator(frameStore: frameStore, onError: onError)
     }
 
     func makeUIView(context: Context) -> MTKView {
         let view = MTKView()
-        view.device = context.coordinator.device
+        // Never assign nil: MTKView may assert. If Metal is
+        // unavailable, keep the view's own device and let draw()
+        // present the clear colour; the error is shown in the UI.
+        if let device = context.coordinator.device {
+            view.device = device
+        }
         view.delegate = context.coordinator
         view.colorPixelFormat = .bgra8Unorm
         view.depthStencilPixelFormat = .invalid
@@ -80,11 +86,14 @@ struct MetalVideoView: UIViewRepresentable {
         private var textureCache: CVMetalTextureCache?
         private weak var metalView: MTKView?
 
-        init(frameStore: VideoFrameStore) {
+        init(frameStore: VideoFrameStore, onError: ((String) -> Void)? = nil) {
             self.frameStore = frameStore
             self.device = MTLCreateSystemDefaultDevice()
             super.init()
-            guard let device else { return }
+            guard let device else {
+                DispatchQueue.main.async { onError?("Metalデバイスを取得できませんでした") }
+                return
+            }
             commandQueue = device.makeCommandQueue()
 
             var cache: CVMetalTextureCache?
@@ -98,12 +107,26 @@ struct MetalVideoView: UIViewRepresentable {
             samplerDescriptor.tAddressMode = .clampToEdge
             samplerState = device.makeSamplerState(descriptor: samplerDescriptor)
 
-            if let library = try? device.makeLibrary(source: Self.shaderSource, options: nil) {
-                let descriptor = MTLRenderPipelineDescriptor()
-                descriptor.vertexFunction = library.makeFunction(name: "zid_vertex")
-                descriptor.fragmentFunction = library.makeFunction(name: "zid_fragment")
-                descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
-                pipelineState = try? device.makeRenderPipelineState(descriptor: descriptor)
+            // Shader compilation can be slow/fail in restricted
+            // environments; do it off the launch path and report
+            // failure instead of crashing or blocking startup.
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                do {
+                    let library = try device.makeLibrary(source: Self.shaderSource, options: nil)
+                    let descriptor = MTLRenderPipelineDescriptor()
+                    descriptor.vertexFunction = library.makeFunction(name: "zid_vertex")
+                    descriptor.fragmentFunction = library.makeFunction(name: "zid_fragment")
+                    descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
+                    let pipeline = try device.makeRenderPipelineState(descriptor: descriptor)
+                    DispatchQueue.main.async {
+                        self?.pipelineState = pipeline
+                        self?.metalView?.setNeedsDisplay()
+                    }
+                } catch {
+                    DispatchQueue.main.async {
+                        onError?("Metalシェーダ初期化失敗: \(error.localizedDescription)")
+                    }
+                }
             }
 
             frameStore.onNewFrame = { [weak self] in
@@ -197,7 +220,7 @@ struct MetalVideoView: UIViewRepresentable {
             commandBuffer.present(drawable)
             commandBuffer.commit()
 
-            _ = CVMetalTextureCacheFlush(textureCache, 0)
+            CVMetalTextureCacheFlush(textureCache, 0)
         }
 
         /// YCbCr -> RGB matrix (limited range), chosen from the pixel

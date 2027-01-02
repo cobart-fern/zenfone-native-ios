@@ -22,6 +22,26 @@ final class SessionController: ObservableObject {
     @Published private(set) var rttMs: Double = 0
     @Published private(set) var decodeMs: Double = 0
     @Published private(set) var droppedFrames: Int = 0
+    /// Drop breakdown: incomplete frames declared lost by the
+    /// reassembler vs completed frames the decoder could not use.
+    @Published private(set) var droppedReassembler: Int = 0
+    @Published private(set) var droppedDecoder: Int = 0
+    @Published private(set) var completedFrames: Int = 0
+    /// dropped / (completed + dropped), percent.
+    @Published private(set) var dropRatePercent: Double = 0
+    @Published private(set) var keyframeRequests: Int = 0
+    /// Kernel UDP receive buffer actually granted, KiB (0 = unknown).
+    @Published private(set) var recvBufferKB: Int = 0
+    /// Touch capture/send state for drag verification: last action with
+    /// send result and age, last normalised coordinate, and counts.
+    /// "cancel" means iPadOS took the touch away (system gesture).
+    @Published private(set) var touchLastAction: String = "-"
+    @Published private(set) var touchLastCoord: String = "-"
+    @Published private(set) var touchDownCount: Int = 0
+    @Published private(set) var touchMoveCount: Int = 0
+    @Published private(set) var touchUpCount: Int = 0
+    @Published private(set) var touchCancelCount: Int = 0
+    @Published private(set) var decoderError: String = ""
     @Published private(set) var statusMessage: String = ""
 
     let frameStore = VideoFrameStore()
@@ -29,8 +49,6 @@ final class SessionController: ObservableObject {
     private let udp = UDPClient()
     private let reassembler = FrameReassembler()
     private let decoder = H264Decoder()
-    /// Serialises reassembler access (receive thread + sweep timer).
-    private let ingestQueue = DispatchQueue(label: "zid.ingest", qos: .userInteractive)
 
     private var manualIP: String = ""
     private var code: String = ""
@@ -48,14 +66,33 @@ final class SessionController: ObservableObject {
     private let counterLock = NSLock()
     private var framesThisWindow = 0
     private var bytesThisWindow = 0
-    private var droppedTotal = 0
+    private var completedTotal = 0
+    private var droppedReassemblerTotal = 0
+    private var droppedDecoderTotal = 0
     private var latestDecodeMs: Double = 0
     private var latestRttMs: Double = 0
+
+    // Touch bookkeeping (main queue only: TouchCaptureView callbacks).
+    private var touchDownTotal = 0
+    private var touchMoveTotal = 0
+    private var touchUpTotal = 0
+    private var touchCancelTotal = 0
+    private var lastTouchLabel = "-"
+    private var lastTouchCoordText = "-"
+    private var lastTouchSentOK = false
+    private var lastTouchMs: UInt64 = 0
+    private var lastTouchPublishMs: UInt64 = 0
+    private var keyframeRequestTotal = 0
 
     private var helloTimer: Timer?
     private var pingTimer: Timer?
     private var statsTimer: Timer?
-    private var sweepTimer: Timer?
+    /// 10 ms sweep on its own queue: expires the reassembler's reorder
+    /// grace promptly without depending on the main run loop (busy
+    /// during touch drags). The reassembler lock serialises it against
+    /// ingest on the UDP receive thread.
+    private var sweepTimer: DispatchSourceTimer?
+    private let sweepQueue = DispatchQueue(label: "zid.sweep", qos: .userInteractive)
 
     init() {
         udp.onDatagram = { [weak self] bytes, srcIP, _ in
@@ -65,15 +102,29 @@ final class SessionController: ObservableObject {
             guard let self else { return }
             self.counterLock.lock()
             self.framesThisWindow += 1
+            self.completedTotal += 1
             self.counterLock.unlock()
             self.stateLock.lock()
             self.lastVideoMs = ZID.nowMs()
+            if frame.isKeyframe {
+                // Recovery arrived: the next loss may request a
+                // keyframe immediately instead of waiting out the
+                // throttle interval.
+                self.lastKeyframeRequestMs = 0
+            }
             self.stateLock.unlock()
             self.decoder.submit(frame)
         }
         reassembler.onDropped = { [weak self] count in
-            self?.addDropped(count)
-            self?.requestKeyframeThrottled()
+            self?.addDroppedReassembler(count)
+        }
+        reassembler.onChainBroken = { [weak self] in
+            guard let self else { return }
+            // Order matters: this fires before the held newer frames
+            // are delivered (see FrameReassembler), so the decoder is
+            // in wait-for-keyframe state before they are submitted.
+            self.decoder.markWaitingForKeyframe()
+            self.requestKeyframeThrottled()
         }
         decoder.onPixelBuffer = { [weak self] buffer, width, height in
             guard let self else { return }
@@ -82,6 +133,7 @@ final class SessionController: ObservableObject {
                 if self.videoWidth != width { self.videoWidth = width }
                 if self.videoHeight != height { self.videoHeight = height }
                 if self.state != .connected { self.state = .connected }
+                if !self.decoderError.isEmpty { self.decoderError = "" }
             }
         }
         decoder.onDecodeMs = { [weak self] ms in
@@ -95,7 +147,13 @@ final class SessionController: ObservableObject {
             self?.requestKeyframeThrottled()
         }
         decoder.onDroppedFrame = { [weak self] in
-            self?.addDropped(1)
+            self?.addDroppedDecoder(1)
+        }
+        decoder.onError = { [weak self] message in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if self.decoderError != message { self.decoderError = message }
+            }
         }
     }
 
@@ -112,17 +170,35 @@ final class SessionController: ObservableObject {
         learnedServerIP = ""
         lastVideoMs = 0
         lastPongMs = 0
+        lastKeyframeRequestMs = 0
         stateLock.unlock()
         serverIP = ""
         droppedFrames = 0
+        droppedReassembler = 0
+        droppedDecoder = 0
+        completedFrames = 0
+        dropRatePercent = 0
+        keyframeRequests = 0
+        keyframeRequestTotal = 0
+        decoderError = ""
+        touchDownTotal = 0
+        touchMoveTotal = 0
+        touchUpTotal = 0
+        touchCancelTotal = 0
+        lastTouchLabel = "-"
+        lastTouchCoordText = "-"
+        lastTouchMs = 0
+        publishTouchStats()
         counterLock.lock()
-        droppedTotal = 0
+        completedTotal = 0
+        droppedReassemblerTotal = 0
+        droppedDecoderTotal = 0
         framesThisWindow = 0
         bytesThisWindow = 0
         latestRttMs = 0
         latestDecodeMs = 0
         counterLock.unlock()
-        ingestQueue.async { [weak self] in self?.reassembler.reset() }
+        reassembler.reset()
         decoder.reset()
         frameStore.clear()
 
@@ -131,6 +207,7 @@ final class SessionController: ObservableObject {
             statusMessage = "UDPソケットを開けませんでした"
             return
         }
+        recvBufferKB = udp.actualReceiveBufferBytes / 1024
         state = .connecting
         statusMessage = "HELLO送信中（手入力IP + ブロードキャスト）"
         connectStartedMs = ZID.nowMs()
@@ -152,16 +229,14 @@ final class SessionController: ObservableObject {
         statsTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             self?.sendStats()
         }
-        sweepTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
-            guard let self else { return }
-            self.ingestQueue.async { [weak self] in
-                guard let self else { return }
-                if self.reassembler.sweepStale(nowMs: ZID.nowMs()) {
-                    self.requestKeyframeThrottled()
-                }
-            }
+        let sweep = DispatchSource.makeTimerSource(queue: sweepQueue)
+        sweep.schedule(deadline: .now() + 0.01, repeating: 0.01, leeway: .milliseconds(2))
+        sweep.setEventHandler { [weak self] in
+            self?.reassembler.sweepStale(nowMs: ZID.nowMs())
         }
-        for timer in [helloTimer, pingTimer, statsTimer, sweepTimer] {
+        sweep.resume()
+        sweepTimer = sweep
+        for timer in [helloTimer, pingTimer, statsTimer] {
             if let timer { RunLoop.main.add(timer, forMode: .common) }
         }
     }
@@ -173,11 +248,11 @@ final class SessionController: ObservableObject {
         helloTimer?.invalidate(); helloTimer = nil
         pingTimer?.invalidate(); pingTimer = nil
         statsTimer?.invalidate(); statsTimer = nil
-        sweepTimer?.invalidate(); sweepTimer = nil
+        sweepTimer?.cancel(); sweepTimer = nil
         udp.closeSocket()
         decoder.reset()
         frameStore.clear()
-        ingestQueue.async { [weak self] in self?.reassembler.reset() }
+        reassembler.reset()
         if state != .disconnected {
             state = .disconnected
             statusMessage = ""
@@ -194,9 +269,10 @@ final class SessionController: ObservableObject {
         return nil
     }
 
-    private func sendPacket(_ packet: [UInt8]) {
-        guard let ip = destinationIP() else { return }
-        udp.send(packet, to: ip, port: ZID.port)
+    @discardableResult
+    private func sendPacket(_ packet: [UInt8]) -> Bool {
+        guard let ip = destinationIP() else { return false }
+        return udp.send(packet, to: ip, port: ZID.port)
     }
 
     private func sendHello() {
@@ -229,31 +305,111 @@ final class SessionController: ObservableObject {
         stateLock.lock()
         lastKeyframeRequestMs = ZID.nowMs()
         stateLock.unlock()
+        noteKeyframeRequestSent()
         sendPacket(ZID.makePacket(type: .keyframeReq))
     }
 
+    /// Loss-driven keyframe requests: the first one after a keyframe
+    /// was received goes out immediately (the throttle timestamp is
+    /// reset on keyframe arrival); while waiting, re-request at most
+    /// every 250 ms in case the request or the keyframe itself was
+    /// lost. The old fixed 500 ms throttle cost ~12 frames at 24 fps
+    /// per loss event before recovery could even start.
     private func requestKeyframeThrottled() {
         let now = ZID.nowMs()
         stateLock.lock()
         let elapsed = now &- lastKeyframeRequestMs
-        if elapsed >= 500 { lastKeyframeRequestMs = now }
+        if elapsed >= 250 { lastKeyframeRequestMs = now }
         stateLock.unlock()
-        guard elapsed >= 500 else { return }
+        guard elapsed >= 250 else { return }
+        noteKeyframeRequestSent()
         sendPacket(ZID.makePacket(type: .keyframeReq))
     }
 
+    private func noteKeyframeRequestSent() {
+        // Called from main (manual/timeout) and receive/sweep/decode
+        // threads (loss-driven); publish via the main queue.
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.keyframeRequestTotal += 1
+            self.keyframeRequests = self.keyframeRequestTotal
+        }
+    }
+
     func sendTouch(_ event: TouchEvent) {
-        guard state == .connected || state == .connecting else { return }
-        touchSeq &+= 1
-        let payload = ZID.touchPayload(
-            action: event.action,
-            pointerType: event.pointerType,
-            buttons: event.buttons,
-            xNorm: event.xNorm,
-            yNorm: event.yNorm,
-            seq: touchSeq,
-            clientMs: ZID.nowMs())
-        sendPacket(ZID.makePacket(type: .touch, payload: payload))
+        // Capture bookkeeping first: even when not connected, the
+        // overlay should show that the touch reached this app (and
+        // whether it was actually sent), which is exactly what window
+        // drag verification needs to distinguish.
+        switch event.action {
+        case .down: touchDownTotal += 1
+        case .move: touchMoveTotal += 1
+        case .up: touchUpTotal += 1
+        case .cancel: touchCancelTotal += 1
+        case .hover: break
+        }
+        lastTouchLabel = Self.touchLabel(event.action)
+        lastTouchMs = ZID.nowMs()
+        // Plain storage only; published in publishTouchStats() so a
+        // drag does not re-render SwiftUI at touch rate.
+        lastTouchCoordText = String(format: "(%.3f, %.3f)", event.xNorm, event.yNorm)
+
+        var sent = false
+        if state == .connected || state == .connecting {
+            touchSeq &+= 1
+            let payload = ZID.touchPayload(
+                action: event.action,
+                pointerType: event.pointerType,
+                buttons: event.buttons,
+                xNorm: event.xNorm,
+                yNorm: event.yNorm,
+                seq: touchSeq,
+                clientMs: ZID.nowMs())
+            sent = sendPacket(ZID.makePacket(type: .touch, payload: payload))
+        }
+        lastTouchSentOK = sent
+
+        // Publish immediately for down/up/cancel; throttle move/hover
+        // so a drag does not re-render SwiftUI at touch rate. The 1 s
+        // stats sample also refreshes everything (including age).
+        let now = ZID.nowMs()
+        if event.action == .move || event.action == .hover {
+            guard now &- lastTouchPublishMs >= 100 else { return }
+        }
+        lastTouchPublishMs = now
+        publishTouchStats()
+    }
+
+    private static func touchLabel(_ action: ZID.TouchAction) -> String {
+        switch action {
+        case .down: return "down"
+        case .move: return "move"
+        case .up: return "up"
+        case .cancel: return "cancel"
+        case .hover: return "hover"
+        }
+    }
+
+    /// Main queue only.
+    private func publishTouchStats() {
+        touchDownCount = touchDownTotal
+        touchMoveCount = touchMoveTotal
+        touchUpCount = touchUpTotal
+        touchCancelCount = touchCancelTotal
+        if lastTouchMs == 0 {
+            touchLastAction = "-"
+            touchLastCoord = "-"
+            return
+        }
+        touchLastCoord = lastTouchCoordText
+        let ageSec = Double(ZID.nowMs() &- lastTouchMs) / 1000.0
+        let sentText = lastTouchSentOK ? "送信OK" : "未送信"
+        if ageSec >= 1.0 {
+            touchLastAction = String(
+                format: "%@ %@ %.0f秒前", lastTouchLabel, sentText, ageSec)
+        } else {
+            touchLastAction = "\(lastTouchLabel) \(sentText)"
+        }
     }
 
     // MARK: - Receiving (UDP receive thread)
@@ -271,6 +427,13 @@ final class SessionController: ObservableObject {
             let kv = ZID.parseKeyValues(payload)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
+                // A (re-)WELCOME may mean the sender restarted and its
+                // frameIds went back to small values; without a reset
+                // the reassembler watermark would ignore the new
+                // stream as "already delivered". The keyframe request
+                // below re-syncs the decoder.
+                self.reassembler.reset()
+                self.decoder.reset()
                 if let w = kv["w"], let value = Int(w) { self.videoWidth = value }
                 if let h = kv["h"], let value = Int(h) { self.videoHeight = value }
                 if let fps = kv["fps"], let value = Int(fps) { self.remoteFPS = value }
@@ -280,9 +443,12 @@ final class SessionController: ObservableObject {
             }
         case .video:
             learnServer(ip: srcIP)
-            ingestQueue.async { [weak self] in
-                self?.reassembler.ingest(header: header, payload: payload)
-            }
+            // Ingest synchronously on the receive thread: the
+            // reassembler is internally locked, and this removes a
+            // queue hop plus its unbounded backlog (which turned into
+            // latency and, once the kernel buffer filled, silent
+            // fragment loss). Decode submission is non-blocking.
+            reassembler.ingest(header: header, payload: payload)
         case .pong:
             if let pong = ZID.parsePong(payload) {
                 let now = ZID.nowMs()
@@ -316,9 +482,15 @@ final class SessionController: ObservableObject {
         }
     }
 
-    private func addDropped(_ count: Int) {
+    private func addDroppedReassembler(_ count: Int) {
         counterLock.lock()
-        droppedTotal += count
+        droppedReassemblerTotal += count
+        counterLock.unlock()
+    }
+
+    private func addDroppedDecoder(_ count: Int) {
+        counterLock.lock()
+        droppedDecoderTotal += count
         counterLock.unlock()
     }
 
@@ -330,16 +502,25 @@ final class SessionController: ObservableObject {
         let bytes = bytesThisWindow
         framesThisWindow = 0
         bytesThisWindow = 0
-        let dropped = droppedTotal
+        let completed = completedTotal
+        let droppedReassemblerCount = droppedReassemblerTotal
+        let droppedDecoderCount = droppedDecoderTotal
         let decode = latestDecodeMs
         let rtt = latestRttMs
         counterLock.unlock()
 
         recvFPS = Double(frames)
         recvKbps = Double(bytes) * 8.0 / 1000.0
-        droppedFrames = dropped
+        completedFrames = completed
+        droppedReassembler = droppedReassemblerCount
+        droppedDecoder = droppedDecoderCount
+        droppedFrames = droppedReassemblerCount + droppedDecoderCount
+        let denominator = completed + droppedFrames
+        dropRatePercent = denominator > 0
+            ? Double(droppedFrames) * 100.0 / Double(denominator) : 0
         decodeMs = decode
         rttMs = rtt
+        publishTouchStats()
     }
 
     private func checkVideoTimeout() {

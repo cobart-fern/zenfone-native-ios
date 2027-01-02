@@ -16,8 +16,12 @@ final class H264Decoder {
     /// Called when a frame had to be dropped because we are waiting for
     /// (or lost) a keyframe / parameter sets.
     var onNeedsKeyframe: (() -> Void)?
-    /// Called when a submitted frame is dropped due to queue backlog.
+    /// Called when a submitted frame is dropped (queue backlog, or
+    /// undecodable while waiting for a keyframe after playback started).
     var onDroppedFrame: (() -> Void)?
+    /// Called with a human-readable message when decoder/session
+    /// creation fails, so the UI can show it instead of a black screen.
+    var onError: ((String) -> Void)?
 
     private let queue = DispatchQueue(label: "zid.decode", qos: .userInteractive)
     private var session: VTDecompressionSession?
@@ -25,6 +29,9 @@ final class H264Decoder {
     private var sps: Data?
     private var pps: Data?
     private var waitingForKeyframe = true
+    /// Drops before the first decoded frame are connect-time sync, not
+    /// playback loss, so they are not counted as dropped frames.
+    private var hasDecodedOnce = false
     private var ptsCounter: Int64 = 0
     /// Set by the output callback (decode queue, synchronous decode)
     /// and checked by decode() right after DecodeFrame returns.
@@ -33,8 +40,12 @@ final class H264Decoder {
     private let depthLock = NSLock()
     private var queueDepth = 0
     /// If more than this many frames are waiting, drop new P-frames rather
-    /// than building up latency.
-    private let maxQueueDepth = 3
+    /// than building up latency. Decode takes ~3 ms against a ~41 ms
+    /// frame interval at 24 fps, so a backlog is a burst (e.g. the
+    /// reassembler releasing held frames after reordering), not
+    /// sustained overload: 6 absorbs the burst, and dropping a P-frame
+    /// would break the reference chain and cost a whole keyframe cycle.
+    private let maxQueueDepth = 6
 
     func reset() {
         queue.async { [weak self] in
@@ -43,6 +54,20 @@ final class H264Decoder {
             self.sps = nil
             self.pps = nil
             self.waitingForKeyframe = true
+            self.hasDecodedOnce = false
+        }
+    }
+
+    /// The reassembler declared a frame lost, so the reference chain is
+    /// broken even if VideoToolbox has not errored yet. Enqueued on the
+    /// decode queue; the owner calls this before submitting the held
+    /// newer frames, and the serial queue preserves that order, so
+    /// those P-frames are dropped cleanly instead of decoding against a
+    /// missing reference (artifacts / error) — an IDR among them still
+    /// gets through via the hasIDR check in decode().
+    func markWaitingForKeyframe() {
+        queue.async { [weak self] in
+            self?.waitingForKeyframe = true
         }
     }
 
@@ -134,11 +159,14 @@ final class H264Decoder {
         if paramsChanged || session == nil {
             guard let sps, let pps else {
                 waitingForKeyframe = true
+                if hasDecodedOnce { onDroppedFrame?() }
                 onNeedsKeyframe?()
                 return
             }
             if !createSession(sps: sps, pps: pps, width: frame.width, height: frame.height) {
                 waitingForKeyframe = true
+                if hasDecodedOnce { onDroppedFrame?() }
+                onError?("デコーダ初期化失敗（VTDecompressionSessionを作成できません）")
                 onNeedsKeyframe?()
                 return
             }
@@ -154,6 +182,10 @@ final class H264Decoder {
         }
         if waitingForKeyframe {
             guard hasIDR || frame.isKeyframe else {
+                // Completed but undecodable: count it (after playback
+                // started) so the drop rate reflects what the user
+                // actually lost while waiting for the keyframe.
+                if hasDecodedOnce { onDroppedFrame?() }
                 onNeedsKeyframe?()
                 return
             }
@@ -222,6 +254,7 @@ final class H264Decoder {
             session,
             sampleBuffer: sampleBuffer,
             flags: [],
+            frameRefcon: nil,
             infoFlagsOut: nil
         )
         let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000.0
@@ -249,11 +282,15 @@ final class H264Decoder {
                 let sizes = [sps.count, pps.count]
                 return pointers.withUnsafeBufferPointer { pointerBuffer in
                     sizes.withUnsafeBufferPointer { sizeBuffer in
-                        CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                        guard let pointerBase = pointerBuffer.baseAddress,
+                              let sizeBase = sizeBuffer.baseAddress else {
+                            return OSStatus(-1)
+                        }
+                        return CMVideoFormatDescriptionCreateFromH264ParameterSets(
                             allocator: nil,
                             parameterSetCount: 2,
-                            parameterSetPointers: pointerBuffer.baseAddress!,
-                            parameterSetSizes: sizeBuffer.baseAddress!,
+                            parameterSetPointers: pointerBase,
+                            parameterSetSizes: sizeBase,
                             nalUnitHeaderLength: 4,
                             formatDescriptionOut: &formatDesc
                         )
@@ -281,15 +318,21 @@ final class H264Decoder {
             decompressionOutputRefCon: Unmanaged.passUnretained(self).toOpaque()
         )
 
-        let hardwareSpec: [String: Any] = [
-            kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder as String: true
-        ]
+        // The hardware-decoder specification key exists only on iOS 17+.
+        // On iOS 16 pass no specification: VideoToolbox still selects the
+        // hardware H.264 decoder by default on supported devices.
+        var hardwareSpec: CFDictionary?
+        if #available(iOS 17.0, *) {
+            hardwareSpec = [
+                kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder as String: true
+            ] as CFDictionary
+        }
 
         var newSession: VTDecompressionSession?
         var status = VTDecompressionSessionCreate(
             allocator: nil,
             formatDescription: formatDesc,
-            decoderSpecification: hardwareSpec as CFDictionary,
+            decoderSpecification: hardwareSpec,
             imageBufferAttributes: imageBufferAttributes as CFDictionary,
             outputCallback: &record,
             decompressionSessionOut: &newSession
@@ -318,7 +361,7 @@ final class H264Decoder {
 
     private func teardownSession() {
         if let session {
-            _ = VTDecompressionSessionInvalidate(session)
+            VTDecompressionSessionInvalidate(session)
         }
         session = nil
         formatDescription = nil
@@ -336,6 +379,7 @@ final class H264Decoder {
             }
             return
         }
+        hasDecodedOnce = true
         let width = CVPixelBufferGetWidth(imageBuffer)
         let height = CVPixelBufferGetHeight(imageBuffer)
         onPixelBuffer?(imageBuffer, width, height)

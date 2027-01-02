@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import QuartzCore
 
 struct TouchEvent {
     var action: ZID.TouchAction
@@ -20,6 +21,9 @@ struct TouchCaptureView: UIViewRepresentable {
         let view = CaptureUIView()
         view.backgroundColor = .clear
         view.isMultipleTouchEnabled = true
+        // A drag that starts here must not also be delivered to views
+        // underneath/around it.
+        view.isExclusiveTouch = true
         view.onTouch = onTouch
         view.videoRect = videoRect
         return view
@@ -37,14 +41,66 @@ struct TouchCaptureView: UIViewRepresentable {
         private var activeTouch: UITouch?
         private var activePointerType: UInt8 = 0
 
+        /// On-screen marker at the captured touch point, so window-drag
+        /// verification can see whether the touch is reaching this app
+        /// at all (and where). Drawn with layers, not SwiftUI state, so
+        /// it costs no re-render at touch rate. Blue while dragging,
+        /// red flash on cancel (iPadOS took the touch: system gesture).
+        private let markerLayer = CAShapeLayer()
+        private let markerDotLayer = CAShapeLayer()
+
         override init(frame: CGRect) {
             super.init(frame: frame)
             addHoverRecognizer()
+            setupMarker()
         }
 
         required init?(coder: NSCoder) {
             super.init(coder: coder)
             addHoverRecognizer()
+            setupMarker()
+        }
+
+        private func setupMarker() {
+            let radius: CGFloat = 16
+            markerLayer.path = UIBezierPath(
+                ovalIn: CGRect(x: -radius, y: -radius,
+                               width: radius * 2, height: radius * 2)).cgPath
+            markerLayer.fillColor = UIColor.white.withAlphaComponent(0.15).cgColor
+            markerLayer.strokeColor = UIColor(
+                red: 0.10, green: 0.55, blue: 0.95, alpha: 1).cgColor
+            markerLayer.lineWidth = 2.5
+            markerLayer.opacity = 0
+            layer.addSublayer(markerLayer)
+
+            let dotRadius: CGFloat = 3
+            markerDotLayer.path = UIBezierPath(
+                ovalIn: CGRect(x: -dotRadius, y: -dotRadius,
+                               width: dotRadius * 2, height: dotRadius * 2)).cgPath
+            markerDotLayer.fillColor = UIColor.white.cgColor
+            markerDotLayer.opacity = 0
+            layer.addSublayer(markerDotLayer)
+        }
+
+        private func showMarker(at point: CGPoint, cancelled: Bool = false,
+                                faint: Bool = false) {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            markerLayer.position = point
+            markerDotLayer.position = point
+            markerLayer.strokeColor = cancelled
+                ? UIColor.red.cgColor
+                : UIColor(red: 0.10, green: 0.55, blue: 0.95, alpha: 1).cgColor
+            markerLayer.opacity = faint ? 0.45 : 1
+            markerDotLayer.opacity = faint ? 0.45 : 1
+            CATransaction.commit()
+        }
+
+        private func hideMarker() {
+            // Fade out (implicit animation) so up/cancel is visible
+            // briefly instead of vanishing between frames.
+            markerLayer.opacity = 0
+            markerDotLayer.opacity = 0
         }
 
         private func addHoverRecognizer() {
@@ -89,7 +145,9 @@ struct TouchCaptureView: UIViewRepresentable {
             let mouse = isMouse(touch, event: event)
             activePointerType = mouse ? 1 : 0
             let btns: UInt8 = mouse ? max(buttons(from: event?.buttonMask ?? []), 0x01) : 0x01
-            emit(action: .down, point: touch.location(in: self),
+            let point = touch.location(in: self)
+            showMarker(at: point)
+            emit(action: .down, point: point,
                  pointerType: activePointerType, buttons: btns)
         }
 
@@ -97,22 +155,44 @@ struct TouchCaptureView: UIViewRepresentable {
             guard let activeTouch, touches.contains(activeTouch) else { return }
             let btns: UInt8 = activePointerType == 1
                 ? max(buttons(from: event?.buttonMask ?? []), 0x01) : 0x01
-            emit(action: .move, point: activeTouch.location(in: self),
-                 pointerType: activePointerType, buttons: btns)
+            // Send the coalesced intermediate points too: iPadOS batches
+            // touch samples between display frames, and a window drag
+            // tracked only at frame rate feels steppy on the Zenfone
+            // side. Each packet is 60 bytes; even 240/s is negligible.
+            if let coalesced = event?.coalescedTouches(for: activeTouch),
+               coalesced.count > 1 {
+                for sample in coalesced {
+                    emit(action: .move, point: sample.location(in: self),
+                         pointerType: activePointerType, buttons: btns)
+                }
+            } else {
+                emit(action: .move, point: activeTouch.location(in: self),
+                     pointerType: activePointerType, buttons: btns)
+            }
+            showMarker(at: activeTouch.location(in: self))
         }
 
         override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
             guard let activeTouch, touches.contains(activeTouch) else { return }
-            emit(action: .up, point: activeTouch.location(in: self),
+            let point = activeTouch.location(in: self)
+            showMarker(at: point)
+            emit(action: .up, point: point,
                  pointerType: activePointerType, buttons: 0)
             self.activeTouch = nil
+            hideMarker()
         }
 
         override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
             guard let activeTouch, touches.contains(activeTouch) else { return }
-            emit(action: .cancel, point: activeTouch.location(in: self),
+            // iPadOS stole the touch (system gesture / window drag).
+            // The red marker + cancel count in the overlay make this
+            // visible during verification instead of a silent no-op.
+            let point = activeTouch.location(in: self)
+            showMarker(at: point, cancelled: true)
+            emit(action: .cancel, point: point,
                  pointerType: activePointerType, buttons: 0)
             self.activeTouch = nil
+            hideMarker()
         }
 
         @objc private func handleHover(_ recognizer: UIHoverGestureRecognizer) {
@@ -120,8 +200,12 @@ struct TouchCaptureView: UIViewRepresentable {
             guard activeTouch == nil else { return }
             switch recognizer.state {
             case .began, .changed:
-                emit(action: .hover, point: recognizer.location(in: self),
+                let point = recognizer.location(in: self)
+                showMarker(at: point, faint: true)
+                emit(action: .hover, point: point,
                      pointerType: 1, buttons: buttons(from: recognizer.buttonMask))
+            case .ended, .cancelled, .failed:
+                hideMarker()
             default:
                 break
             }
