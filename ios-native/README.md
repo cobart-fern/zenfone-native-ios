@@ -10,7 +10,9 @@ Mac なしで GitHub Actions により未署名 IPA を作り、SideStore / AltS
   Swift Playgrounds（.swiftpm）と XcodeGen（`project.yml`）の両方がここを参照する。
 - `Protocol.swift` — ワイヤプロトコル（UDP 8767、32バイトヘッダ、ビッグエンディアン）
 - `UDPClient.swift` — BSDソケット1本で送受信（受信専用スレッド）
-- `FrameReassembler.swift` — frameId単位の再構成、最新フレーム優先・古い未完成フレーム破棄
+- `FrameReassembler.swift` — frameId単位の再構成・順序保証。UDP順序入れ替わり対策に
+  完成フレームを最大25ms保持して古い未完成フレームの完成を待ち、猶予切れで初めて
+  欠落宣言（デコーダをキーフレーム待ちにしてから後続を渡す）
 - `H264Decoder.swift` — Annex-B解析 → SPS/PPSから `CMVideoFormatDescription` →
   `VTDecompressionSession`（同期デコード、再順序なし、NV12出力、デコード時間計測）
 - `MetalVideoView.swift` — `CVMetalTextureCache` でNV12をMetal描画（アスペクトフィット）
@@ -18,7 +20,9 @@ Mac なしで GitHub Actions により未署名 IPA を作り、SideStore / AltS
 - `SessionController.swift` — HELLO/WELCOME、PINGでRTT計測、STATS 2秒間隔送信、
   キーフレーム要求（接続時・欠落検知時・1秒無映像時）
 - `ContentView.swift` — 接続パネル + 統計オーバーレイ（受信fps / kbps / RTT /
-  デコードms / 破棄フレーム数 / 接続状態）
+  デコードms / 破棄数・破棄率・内訳 / タッチ送信状態 / 全画面・ウィンドウ判定）。
+  システムジェスチャ遅延（全辺）・ホームインジケータ自動非表示、接続後は
+  パネル自動で畳む、統計はタッチを奪わない
 
 ## プロトコル要約
 
@@ -61,8 +65,22 @@ Mac なしで GitHub Actions により未署名 IPA を作り、SideStore / AltS
      拒否した場合は 設定 → プライバシーとセキュリティ → ローカルネットワーク
      で本アプリをONにする。
 3. 映像が全画面表示され、右上に統計が出る。タッチ・マウス（hover含む）は
-   映像矩形で正規化して Zenfone へ送られる。
+   映像矩形で正規化して Zenfone へ送られる。接続すると接続パネルは自動で畳まれる。
 4. 「パネルを隠す」で接続パネルを消せる。「キーフレーム要求」は手動再同期用。
+
+## ウィンドウ移動の検証（全画面が必須）
+
+分割表示・Slide Over・Stage Manager・Swift Playgrounds のウィンドウ表示では、
+上端ドラッグは iPadOS のウィンドウ操作として奪われ、アプリにタッチが届かない。
+これはアプリ内 API では上書きできない（IPA版でも同じ。`UIRequiresFullScreen` は
+分割表示への参加を防ぐが、Playgrounds 実行時のウィンドウは防げない）。
+検証時はウィンドウを最大化（全画面）するか、設定→ホーム画面とDock→
+マルチタスクで Stage Manager を切ること。アプリはウィンドウ表示を検出して
+画面下部に警告を出し、統計の「表示」行にも出す。
+画面端スワイプは全辺とも遅延設定済み（1回目はアプリに届き、2回目で
+システム動作）。タッチが届いているかは画面上の円マーカー（cancel時は赤）と
+統計の「直近タッチ / タッチ d/m/u / タッチcancel」で確認できる。
+cancel が増える場合は iPadOS にタッチを奪われている。
 
 ## 遅延比較の測り方（Safari/WebRTC版との比較）
 
