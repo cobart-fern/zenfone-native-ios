@@ -18,8 +18,8 @@ let package = Package(
             bundleIdentifier: "com.emu.zenfonenative",
             // teamIdentifier omitted (nil): Swift Playgrounds fills in
             // the signed-in team; an empty string is not a valid team.
-            displayVersion: "1.0",
-            bundleVersion: "1",
+            displayVersion: "1.1",
+            bundleVersion: "5",
             supportedDeviceFamilies: [
                 .pad,
                 .phone
